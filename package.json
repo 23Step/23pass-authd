@@ -1,0 +1,68 @@
+{
+  "name": "@23pass/authd",
+  "version": "2.2.0",
+  "description": "Official 23Pass Zero-Code Reverse Proxy & API Gateway Auth Sidecar (NGINX auth_request, Traefik forwardAuth, Caddy forward_auth, Envoy/Istio ext_authz)",
+  "license": "MIT",
+  "author": "23Pass <support@23pass.com.au>",
+  "homepage": "https://23pass.com.au/docs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/23Step/23pass-authd.git"
+  },
+  "bugs": {
+    "url": "https://github.com/23Step/23pass-authd/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "main": "./dist/app.js",
+  "types": "./dist/app.d.ts",
+  "bin": {
+    "23pass-authd": "./dist/server.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "start": "node dist/server.js",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "dependencies": {
+    "@23pass/node": "^2.2.0",
+    "@hono/node-server": "^1.14.1",
+    "hono": "^4.7.9"
+  },
+  "devDependencies": {
+    "@noble/post-quantum": "^0.8.0",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  },
+  "keywords": [
+    "23pass",
+    "authd",
+    "sidecar",
+    "nginx",
+    "traefik",
+    "caddy",
+    "envoy",
+    "istio",
+    "forward-auth",
+    "ext-authz",
+    "australia",
+    "identity",
+    "3fa",
+    "pqc",
+    "ml-dsa"
+  ]
+}

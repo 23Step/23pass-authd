@@ -1,0 +1,465 @@
+import { describe, expect, it } from 'vitest';
+import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
+import {
+  PASS23_HEADERS,
+  createProbeChallenge,
+  sealEdgeSessionToken,
+  type JWK,
+  type JSONWebKeySet,
+  type KycStrength,
+  type SdkPolicySnapshot,
+  type SdkVerificationLane,
+} from '@23pass/node';
+import { createAuthSidecarApp } from './app.js';
+
+const encoder = new TextEncoder();
+
+function toBase64Url(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString('base64url');
+}
+
+function generateTestMlDsa87Bundle(): {
+  privateKey: Uint8Array;
+  kid: string;
+  jwks: JSONWebKeySet;
+} {
+  const seed = new Uint8Array(32);
+  crypto.getRandomValues(seed);
+  const { publicKey, secretKey } = ml_dsa87.keygen(seed);
+  const kid = `test-mldsa87-${crypto.randomUUID().slice(0, 8)}`;
+  const publicJwk: JWK = {
+    kty: 'AKP',
+    alg: 'ML-DSA-87',
+    kid,
+    use: 'sig',
+    pub: toBase64Url(publicKey),
+  };
+  return {
+    privateKey: secretKey,
+    kid,
+    jwks: { keys: [publicJwk] },
+  };
+}
+
+function signTestEdgeJwt(
+  input: {
+    userId: string;
+    tenantHostname: string;
+    kycLane: SdkVerificationLane;
+    kycStrength?: KycStrength;
+    country: string;
+    issuer: string;
+    ttlSeconds?: number;
+  },
+  keys: { privateKey: Uint8Array; kid: string },
+): { token: string } {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const headerB64 = toBase64Url(
+    encoder.encode(JSON.stringify({ alg: 'ML-DSA-87', typ: 'JWT', kid: keys.kid })),
+  );
+  const payloadB64 = toBase64Url(
+    encoder.encode(
+      JSON.stringify({
+        iss: input.issuer,
+        sub: input.userId,
+        aud: input.tenantHostname,
+        iat: nowSec,
+        exp: nowSec + (input.ttlSeconds ?? 120),
+        jti: `jti_${crypto.randomUUID()}`,
+        kyc_verified: true,
+        kyc_lane: input.kycLane,
+        kyc_strength: input.kycStrength ?? 'standard',
+        country: input.country,
+        token_use: 'callback',
+      }),
+    ),
+  );
+  const signingInput = encoder.encode(`${headerB64}.${payloadB64}`);
+  const sig = ml_dsa87.sign(signingInput, keys.privateKey);
+  return { token: `${headerB64}.${payloadB64}.${toBase64Url(sig)}` };
+}
+
+describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
+  const SITE_KEY = 'pk_live_sidecar_test';
+  const SECRET_KEY = 'sk_live_sidecar_secret_0123456789abcdef';
+  const HOSTNAME = 'api.ausbank.com.au';
+  const AUTH_ORIGIN = 'https://auth.23pass.com';
+
+  async function buildFixture(proxyMode: 'standard' | 'nginx' = 'standard') {
+    const keys = generateTestMlDsa87Bundle();
+    const policy: SdkPolicySnapshot = {
+      version: 1,
+      site_key: SITE_KEY,
+      hostname: HOSTNAME,
+      display_name: 'AusBank API',
+      status: 'active',
+      mode: 'enforce',
+      route_strategy: 'protect_listed',
+      protected_routes: [
+        { pattern: '/admin/*', methods: [], gate_policy: 'all_traffic', min_identity_strength: 'standard' },
+        { pattern: '/api/*', methods: ['GET', 'POST'], gate_policy: 'foreign_only', min_identity_strength: 'lite' },
+      ],
+      gate_policy: 'foreign_only',
+      min_identity_strength: 'standard',
+      session_ttl_days: 30,
+      block_au_vpns: true,
+      allow_verified_bots: false,
+      fail_open: false,
+      allowed_bot_categories: [],
+      bypass_paths: ['/api/public/health'],
+      ip_allowlist: ['203.0.113.10'],
+      auth_origin: AUTH_ORIGIN,
+      jwks: keys.jwks as { keys: Array<Record<string, unknown>> },
+      au_vpn_asns: [9009],
+      updated_at: new Date().toISOString(),
+    };
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/v1/policy')) {
+        return Response.json(policy, { status: 200, headers: { ETag: '"etag-sidecar-1"' } });
+      }
+      return new Response('Not found', { status: 404 });
+    };
+
+    const sidecar = createAuthSidecarApp({
+      defaultProxyMode: proxyMode,
+      defaultHostname: HOSTNAME,
+      guardConfig: {
+        siteKey: SITE_KEY,
+        secretKey: SECRET_KEY,
+        authOrigin: AUTH_ORIGIN,
+        trustedGeoProvider: 'cloudflare',
+        geoLookup: false,
+        fetchImpl,
+      },
+    });
+    await sidecar.guard.syncPolicy(true);
+    return { ...sidecar, keys, policy };
+  }
+
+  it('returns readiness metadata on /healthz', async () => {
+    const { app } = await buildFixture();
+    const res = await app.request('http://127.0.0.1:2323/healthz');
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      ok: boolean;
+      service: string;
+      version: string;
+      policy_synced: boolean;
+      hostname: string;
+      protected_routes_count: number;
+    };
+    expect(body.ok).toBe(true);
+    expect(body.service).toBe('23pass-authd');
+    expect(body.version).toBe('2.2.0');
+    expect(body.policy_synced).toBe(true);
+    expect(body.hostname).toBe(HOSTNAME);
+    expect(body.protected_routes_count).toBe(2);
+  });
+
+  it('allows domestic AU fast-path via Traefik/Caddy /check and strips spoofed client X-23Pass headers', async () => {
+    const { app } = await buildFixture('standard');
+    const res = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/api/accounts',
+        'CF-IPCountry': 'AU',
+        'X-23Pass-Verified': '1',
+        'X-23Pass-User-Id': 'spoofed_admin',
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get(PASS23_HEADERS.VERIFIED)).toBe('0');
+    expect(res.headers.get(PASS23_HEADERS.DECISION)).toBe('domestic_fastpath');
+    expect(res.headers.get(PASS23_HEADERS.COUNTRY)).toBe('AU');
+    expect(res.headers.get(PASS23_HEADERS.USER_ID)).toBe('');
+  });
+
+  it('returns 302 in standard mode (Traefik/Caddy/Envoy) and 401 + X-23Pass-Redirect in nginx mode for browser navigation', async () => {
+    const { app } = await buildFixture('standard');
+    const browserHeaders = {
+      'X-Forwarded-Host': HOSTNAME,
+      'X-Forwarded-Proto': 'https',
+      'X-Forwarded-Method': 'GET',
+      'X-Forwarded-Uri': '/admin/users?page=2',
+      'CF-IPCountry': 'US',
+      Accept: 'text/html',
+      'Sec-Fetch-Mode': 'navigate',
+    };
+
+    const traefikRes = await app.request('http://127.0.0.1:2323/check', { headers: browserHeaders });
+    expect(traefikRes.status).toBe(302);
+    expect(traefikRes.headers.get('Location')).toContain(`${AUTH_ORIGIN}/verify?`);
+    expect(traefikRes.headers.get('Location')).toContain('return_to=https%3A%2F%2Fapi.ausbank.com.au%2Fadmin%2Fusers%3Fpage%3D2');
+
+    const nginxRes = await app.request('http://127.0.0.1:2323/_23pass_auth?mode=nginx', {
+      headers: browserHeaders,
+    });
+    expect(nginxRes.status).toBe(401);
+    expect(nginxRes.headers.get(PASS23_HEADERS.ACTION)).toBe('redirect');
+    expect(nginxRes.headers.get(PASS23_HEADERS.REDIRECT)).toContain(`${AUTH_ORIGIN}/verify?`);
+  });
+
+  it('verifies X-23Pass-Token & Authorization Bearer session tokens on /check and revokes on overseas geo-jump', async () => {
+    const { app } = await buildFixture('standard');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const sealed = await sealEdgeSessionToken(
+      {
+        iss: AUTH_ORIGIN,
+        sub: 'usr_au_engineer_01',
+        aud: HOSTNAME,
+        iat: nowSec,
+        exp: nowSec + 3600,
+        jti: 'jti_header_1',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'AU',
+        token_use: 'session',
+      },
+      SECRET_KEY,
+    );
+
+    const okRes = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'POST',
+        'X-Forwarded-Uri': '/admin/payouts',
+        'CF-IPCountry': 'AU',
+        [PASS23_HEADERS.TOKEN]: sealed,
+      },
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get(PASS23_HEADERS.VERIFIED)).toBe('1');
+    expect(okRes.headers.get(PASS23_HEADERS.DECISION)).toBe('verified_token');
+    expect(okRes.headers.get(PASS23_HEADERS.USER_ID)).toBe('usr_au_engineer_01');
+    expect(okRes.headers.get(PASS23_HEADERS.STRENGTH)).toBe('standard');
+
+    const bearerRes = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'POST',
+        'X-Forwarded-Uri': '/admin/payouts',
+        'CF-IPCountry': 'AU',
+        Authorization: `Bearer ${sealed}`,
+      },
+    });
+    expect(bearerRes.status).toBe(200);
+    expect(bearerRes.headers.get(PASS23_HEADERS.DECISION)).toBe('verified_token');
+
+    const jumpedRes = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'POST',
+        'X-Forwarded-Uri': '/admin/payouts',
+        'CF-IPCountry': 'RU',
+        [PASS23_HEADERS.TOKEN]: sealed,
+      },
+    });
+    expect(jumpedRes.status).toBe(401);
+  });
+
+  it('exchanges ML-DSA-87 callback pass_token for a JSON X-23Pass-Token and answers signed probes on /__23pass/callback', async () => {
+    const { app, keys } = await buildFixture('standard');
+    const handoff = signTestEdgeJwt(
+      {
+        userId: 'usr_mobile_api_42',
+        tenantHostname: HOSTNAME,
+        kycLane: 'strong_id_sms_bank',
+        kycStrength: 'strong',
+        country: 'AU',
+        issuer: AUTH_ORIGIN,
+        ttlSeconds: 120,
+      },
+      keys,
+    );
+
+    const exchangeRes = await app.request(`https://${HOSTNAME}/__23pass/callback`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'CF-IPCountry': 'AU',
+      },
+      body: JSON.stringify({ pass_token: handoff.token, mode: 'token' }),
+    });
+    expect(exchangeRes.status).toBe(200);
+    const exchangeBody = (await exchangeRes.json()) as {
+      ok: boolean;
+      header: string;
+      session_token: string;
+      user_id: string;
+      kyc_strength: string;
+    };
+    expect(exchangeBody.ok).toBe(true);
+    expect(exchangeBody.header).toBe('X-23Pass-Token');
+    expect(exchangeBody.session_token.startsWith('v2pqc.')).toBe(true);
+    expect(exchangeBody.user_id).toBe('usr_mobile_api_42');
+    expect(exchangeBody.kyc_strength).toBe('strong');
+
+    const probeChallenge = await createProbeChallenge(SECRET_KEY);
+    const probeRes = await app.request(`https://${HOSTNAME}/__23pass/callback`, {
+      method: 'GET',
+      headers: { [PASS23_HEADERS.PROBE]: probeChallenge.header },
+    });
+    expect(probeRes.status).toBe(200);
+    const probeBody = (await probeRes.json()) as { ok: boolean; site_key: string; policy_synced: boolean };
+    expect(probeBody.ok).toBe(true);
+    expect(probeBody.site_key).toBe(SITE_KEY);
+    expect(probeBody.policy_synced).toBe(true);
+  });
+
+  it('rejects revoked __Host-23pass_session cookies and forwards Max-Age=0 in both standard and NGINX modes', async () => {
+    const keys = generateTestMlDsa87Bundle();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const policy: SdkPolicySnapshot = {
+      version: 1,
+      site_key: SITE_KEY,
+      hostname: HOSTNAME,
+      display_name: 'AusBank API',
+      status: 'active',
+      mode: 'enforce',
+      route_strategy: 'protect_listed',
+      protected_routes: [
+        { pattern: '/admin/*', methods: [], gate_policy: 'all_traffic', min_identity_strength: 'standard' },
+      ],
+      gate_policy: 'foreign_only',
+      min_identity_strength: 'standard',
+      session_ttl_days: 30,
+      block_au_vpns: true,
+      allow_verified_bots: false,
+      fail_open: false,
+      allowed_bot_categories: [],
+      bypass_paths: [],
+      ip_allowlist: [],
+      auth_origin: AUTH_ORIGIN,
+      jwks: keys.jwks as { keys: Array<Record<string, unknown>> },
+      au_vpn_asns: [9009],
+      revoked_users: { usr_revoked_sidecar: nowSec },
+      updated_at: new Date().toISOString(),
+    };
+
+    const sidecar = createAuthSidecarApp({
+      defaultProxyMode: 'standard',
+      defaultHostname: HOSTNAME,
+      guardConfig: {
+        siteKey: SITE_KEY,
+        secretKey: SECRET_KEY,
+        authOrigin: AUTH_ORIGIN,
+        trustedGeoProvider: 'cloudflare',
+        geoLookup: false,
+        fetchImpl: async () => Response.json(policy, { status: 200, headers: { ETag: '"etag-rev"' } }),
+      },
+    });
+    await sidecar.guard.syncPolicy(true);
+
+    const sealed = await sealEdgeSessionToken(
+      {
+        iss: AUTH_ORIGIN,
+        sub: 'usr_revoked_sidecar',
+        aud: HOSTNAME,
+        iat: nowSec - 10,
+        exp: nowSec + 3600,
+        jti: 'jti_rev_sidecar',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'AU',
+        token_use: 'session',
+      },
+      SECRET_KEY,
+    );
+
+    const stdRes = await sidecar.app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/admin/dashboard',
+        Accept: 'text/html',
+        'CF-IPCountry': 'AU',
+        Cookie: `__Host-23pass_session=${sealed}`,
+      },
+    });
+    expect(stdRes.status).toBe(302);
+    expect(stdRes.headers.get('Set-Cookie')).toContain('__Host-23pass_session=;');
+    expect(stdRes.headers.get('Set-Cookie')).toContain('Max-Age=0');
+
+    const nginxRes = await sidecar.app.request('http://127.0.0.1:2323/_23pass_auth?mode=nginx', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/admin/dashboard',
+        Accept: 'text/html',
+        'CF-IPCountry': 'AU',
+        Cookie: `__Host-23pass_session=${sealed}`,
+      },
+    });
+    expect(nginxRes.status).toBe(401);
+    expect(nginxRes.headers.get('Set-Cookie')).toContain('__Host-23pass_session=;');
+    expect(nginxRes.headers.get('Set-Cookie')).toContain('Max-Age=0');
+  });
+
+  it('forwards X-23Pass-Break-Glass header for verified break-glass sessions and strips spoofed client headers', async () => {
+    const { app } = await buildFixture('standard');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const sealedBg = await sealEdgeSessionToken(
+      {
+        iss: AUTH_ORIGIN,
+        sub: 'pass:bgp_sidecar_1',
+        aud: HOSTNAME,
+        iat: nowSec,
+        exp: nowSec + 1800,
+        jti: 'jti_bg_sidecar_1',
+        kyc_verified: true,
+        kyc_lane: 'break_glass_id',
+        kyc_strength: 'standard',
+        session_max_age: 1800,
+        allowed_routes: ['/admin/*'],
+        break_glass_code: 'BG-SIDECAR-99',
+        country: 'US',
+        session_country: 'US',
+        token_use: 'session',
+      },
+      SECRET_KEY,
+    );
+
+    const okRes = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/admin/dashboard',
+        'CF-IPCountry': 'US',
+        [PASS23_HEADERS.BREAK_GLASS_CODE]: 'SPOOFED-CODE',
+        Cookie: `__Host-23pass_session=${sealedBg}`,
+      },
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get(PASS23_HEADERS.VERIFIED)).toBe('1');
+    expect(okRes.headers.get(PASS23_HEADERS.DECISION)).toBe('break_glass_id');
+    expect(okRes.headers.get(PASS23_HEADERS.LANE)).toBe('break_glass_id');
+    expect(okRes.headers.get(PASS23_HEADERS.BREAK_GLASS_CODE)).toBe('BG-SIDECAR-99');
+  });
+
+  it('loads PASS23_SESSION_DAYS=0 and PASS23_ACTION_SESSION_TTL_SECONDS from env', async () => {
+    const { loadAuthSidecarOptionsFromEnv } = await import('./app.js');
+    const opts = loadAuthSidecarOptionsFromEnv({
+      PASS23_SITE_KEY: SITE_KEY,
+      PASS23_SECRET_KEY: SECRET_KEY,
+      PASS23_SESSION_DAYS: '0',
+      PASS23_ACTION_SESSION_TTL_SECONDS: '300',
+    });
+    expect(opts.guardConfig.sessionDays).toBe(0);
+    expect(opts.guardConfig.actionSessionTtlSeconds).toBe(300);
+  });
+});
