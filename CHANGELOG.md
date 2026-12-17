@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.0 — 2026-12-17
+
+- Added composable **Physical Security Key (FIDO2 / AAL3)** and **4FA** support via `@23pass/node@2.3.0`: strips spoofed client `X-23Pass-Hardware-Key` headers and forwards verified `X-23Pass-Hardware-Key: 1` upstream.
+- Added OCI `org.opencontainers.image.source` labels to link `ghcr.io/23step/23pass-authd` directly to `23Step/23pass-authd` and added optional npm publish workflow for `@23pass/authd`.
+
 ## 2.2.0 — 2026-12-17
 
 - Initial standalone open-source release of `23pass-authd` (`@23pass/authd`, MIT License) powered by `@23pass/node@2.2.0`.

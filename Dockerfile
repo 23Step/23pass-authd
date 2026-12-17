@@ -13,6 +13,9 @@ COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
 FROM node:22-slim AS runtime
+LABEL org.opencontainers.image.source="https://github.com/23Step/23pass-authd"
+LABEL org.opencontainers.image.description="Official 23Pass Zero-Code Reverse Proxy & API Gateway Auth Sidecar (NGINX, Traefik, Caddy, Envoy/Istio)"
+LABEL org.opencontainers.image.licenses="MIT"
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=2323

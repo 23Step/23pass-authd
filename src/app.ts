@@ -21,6 +21,7 @@ const SPOOFABLE_PASS23_RESPONSE_HEADERS = new Set<string>([
   PASS23_HEADERS.USER_ID.toLowerCase(),
   PASS23_HEADERS.LANE.toLowerCase(),
   PASS23_HEADERS.STRENGTH.toLowerCase(),
+  PASS23_HEADERS.HARDWARE_KEY.toLowerCase(),
   PASS23_HEADERS.COUNTRY.toLowerCase(),
   PASS23_HEADERS.DECISION.toLowerCase(),
   PASS23_HEADERS.ROUTE.toLowerCase(),
@@ -127,6 +128,9 @@ function applyContextHeaders(target: Headers, ctx: Pass23RequestContext): void {
   target.set(PASS23_HEADERS.USER_ID, ctx.userId ?? '');
   target.set(PASS23_HEADERS.LANE, ctx.lane ?? '');
   target.set(PASS23_HEADERS.STRENGTH, ctx.strength ?? '');
+  if (ctx.hardwareKeyVerified) {
+    target.set(PASS23_HEADERS.HARDWARE_KEY, '1');
+  }
   if (ctx.breakGlassCode) {
     target.set(PASS23_HEADERS.BREAK_GLASS_CODE, ctx.breakGlassCode);
   }
@@ -159,7 +163,7 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
     return c.json({
       ok: true,
       service: '23pass-authd',
-      version: '2.2.0',
+      version: '2.3.0',
       proxy_mode: defaultMode,
       policy_synced: policy.synced,
       hostname: policy.hostname,

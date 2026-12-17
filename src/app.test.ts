@@ -152,7 +152,7 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     };
     expect(body.ok).toBe(true);
     expect(body.service).toBe('23pass-authd');
-    expect(body.version).toBe('2.2.0');
+    expect(body.version).toBe('2.3.0');
     expect(body.policy_synced).toBe(true);
     expect(body.hostname).toBe(HOSTNAME);
     expect(body.protected_routes_count).toBe(2);
@@ -449,6 +449,73 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     expect(okRes.headers.get(PASS23_HEADERS.DECISION)).toBe('break_glass_id');
     expect(okRes.headers.get(PASS23_HEADERS.LANE)).toBe('break_glass_id');
     expect(okRes.headers.get(PASS23_HEADERS.BREAK_GLASS_CODE)).toBe('BG-SIDECAR-99');
+  });
+
+  it('forwards X-23Pass-Hardware-Key for physical-key sessions and strips spoofed client header', async () => {
+    const { app } = await buildFixture('standard');
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const sealedNoKey = await sealEdgeSessionToken(
+      {
+        iss: AUTH_ORIGIN,
+        sub: 'usr-sidecar-nokey',
+        aud: HOSTNAME,
+        iat: nowSec,
+        exp: nowSec + 1800,
+        jti: 'jti_sidecar_nokey',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'AU',
+        token_use: 'session',
+      },
+      SECRET_KEY,
+    );
+    const spoofedRes = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/admin/dashboard',
+        'CF-IPCountry': 'AU',
+        [PASS23_HEADERS.HARDWARE_KEY]: '1',
+        Cookie: `__Host-23pass_session=${sealedNoKey}`,
+      },
+    });
+    expect(spoofedRes.status).toBe(200);
+    expect(spoofedRes.headers.get(PASS23_HEADERS.HARDWARE_KEY)).toBeNull();
+
+    const sealedWithKey = await sealEdgeSessionToken(
+      {
+        iss: AUTH_ORIGIN,
+        sub: 'usr-sidecar-4fa',
+        aud: HOSTNAME,
+        iat: nowSec,
+        exp: nowSec + 1800,
+        jti: 'jti_sidecar_4fa',
+        kyc_verified: true,
+        kyc_lane: 'strong_id_sms_bank',
+        kyc_strength: 'strong',
+        hwk: true,
+        country: 'AU',
+        session_country: 'AU',
+        token_use: 'session',
+      },
+      SECRET_KEY,
+    );
+    const hwkRes = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/admin/dashboard',
+        'CF-IPCountry': 'AU',
+        Cookie: `__Host-23pass_session=${sealedWithKey}`,
+      },
+    });
+    expect(hwkRes.status).toBe(200);
+    expect(hwkRes.headers.get(PASS23_HEADERS.HARDWARE_KEY)).toBe('1');
   });
 
   it('loads PASS23_SESSION_DAYS=0 and PASS23_ACTION_SESSION_TTL_SECONDS from env', async () => {

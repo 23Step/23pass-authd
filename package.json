@@ -1,6 +1,6 @@
 {
   "name": "@23pass/authd",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Official 23Pass Zero-Code Reverse Proxy & API Gateway Auth Sidecar (NGINX auth_request, Traefik forwardAuth, Caddy forward_auth, Envoy/Istio ext_authz)",
   "license": "MIT",
   "author": "23Pass <support@23pass.com.au>",
@@ -38,7 +38,7 @@
     "prepublishOnly": "npm run typecheck && npm test && npm run build"
   },
   "dependencies": {
-    "@23pass/node": "^2.2.0",
+    "@23pass/node": "^2.3.0",
     "@hono/node-server": "^1.14.1",
     "hono": "^4.7.9"
   },

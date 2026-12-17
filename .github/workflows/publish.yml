@@ -1,4 +1,4 @@
-name: Publish Container Image (GHCR)
+name: Publish Container Image (GHCR) & npm
 
 on:
   release:
@@ -7,6 +7,7 @@ on:
 permissions:
   contents: read
   packages: write
+  id-token: write
 
 jobs:
   docker:
@@ -30,6 +31,37 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          labels: |
+            org.opencontainers.image.source=https://github.com/23Step/23pass-authd
+            org.opencontainers.image.licenses=MIT
           tags: |
             ghcr.io/23step/23pass-authd:latest
             ghcr.io/23step/23pass-authd:${{ steps.meta.outputs.version }}
+
+  npm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+      - name: Check NPM_TOKEN
+        id: auth
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "NPM_TOKEN not configured on 23Step/23pass-authd; skipping npm publish."
+          fi
+      - if: steps.auth.outputs.configured == 'true'
+        run: npm install
+      - if: steps.auth.outputs.configured == 'true'
+        run: npm run typecheck && npm test && npm run build
+      - if: steps.auth.outputs.configured == 'true'
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
