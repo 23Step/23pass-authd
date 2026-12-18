@@ -12,11 +12,24 @@ async function main() {
   await guard.syncPolicy(true).catch(() => null);
   const status = guard.getPolicyStatus();
 
-  serve({ fetch: app.fetch, port, hostname }, () => {
+  const server = serve({ fetch: app.fetch, port, hostname }, () => {
     console.log(
       `[23pass-authd] Listening on http://${hostname}:${port} (mode=${options.defaultProxyMode}, policy=${status.synced ? `synced:${status.hostname}` : 'pending'})`,
     );
   });
+
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await Promise.race([
+      new Promise<void>((resolve) => server.close(() => resolve())),
+      new Promise<void>((resolve) => setTimeout(resolve, 8_000)),
+    ]);
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => void shutdown());
+  process.on('SIGINT', () => void shutdown());
 }
 
 main().catch((err) => {

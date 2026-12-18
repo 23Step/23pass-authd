@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.0 — 2026-12-18
+
+- Added dedicated `/readyz` readiness endpoint (returns `503` until initial policy sync completes), minimal production `/healthz` output (`verboseHealthz` defaults off in production), and graceful `SIGTERM`/`SIGINT` server draining.
+- Hardened reverse-proxy header parsing (`proxyType`, `lockProxyMode`, `trustedProxyHops`, dedicated `/_23pass_auth_nginx` endpoint): prevents comma-split URI bypasses, validates forwarded Host & HTTP methods (`400` on malformed input), enforces 16 KiB callback body limits (`413`), strips spoofed `X-23Pass-Dev-*` & `X-23Pass-CF-*` headers, and always emits explicit `0` / `""` context headers so proxies overwrite untrusted client values.
+- Upgraded `@hono/node-server` to `^2.1.13`.
+
 ## 2.3.0 — 2026-12-17
 
 - Added composable **Physical Security Key (FIDO2 / AAL3)** and **4FA** support via `@23pass/node@2.3.0`: strips spoofed client `X-23Pass-Hardware-Key` headers and forwards verified `X-23Pass-Hardware-Key: 1` upstream.

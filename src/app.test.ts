@@ -145,14 +145,12 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     const body = (await res.json()) as {
       ok: boolean;
       service: string;
-      version: string;
       policy_synced: boolean;
       hostname: string;
       protected_routes_count: number;
     };
     expect(body.ok).toBe(true);
     expect(body.service).toBe('23pass-authd');
-    expect(body.version).toBe('2.3.0');
     expect(body.policy_synced).toBe(true);
     expect(body.hostname).toBe(HOSTNAME);
     expect(body.protected_routes_count).toBe(2);
@@ -484,7 +482,12 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
       },
     });
     expect(spoofedRes.status).toBe(200);
-    expect(spoofedRes.headers.get(PASS23_HEADERS.HARDWARE_KEY)).toBeNull();
+    // Always emits explicit '0' / '' values so downstream reverse proxies overwrite spoofed client headers
+    expect(spoofedRes.headers.get(PASS23_HEADERS.HARDWARE_KEY)).toBe('0');
+    expect(spoofedRes.headers.get(PASS23_HEADERS.BREAK_GLASS_CODE)).toBe('');
+    expect(spoofedRes.headers.get(PASS23_HEADERS.MONITOR_WOULD_GATE)).toBe('0');
+    expect(spoofedRes.headers.get(PASS23_HEADERS.FAIL_OPEN)).toBe('');
+    expect(spoofedRes.headers.get(PASS23_HEADERS.FAIL_OPEN_REASON)).toBe('');
 
     const sealedWithKey = await sealEdgeSessionToken(
       {
@@ -528,5 +531,148 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     });
     expect(opts.guardConfig.sessionDays).toBe(0);
     expect(opts.guardConfig.actionSessionTtlSeconds).toBe(300);
+    expect(opts.lockProxyMode).toBe(true);
+    expect(opts.proxyType).toBe('auto');
+  });
+
+  it('prevents forward-auth bypass via comma-split URIs, proxyType mismatch, bad host, and invalid method', async () => {
+    const { app, policy } = await buildFixture('standard');
+
+    const commaBypass = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/api/public/health,/admin/secret',
+        'CF-IPCountry': 'US',
+      },
+    });
+    expect(commaBypass.headers.get(PASS23_HEADERS.DECISION)).not.toBe('bypass_path');
+
+    const adminComma = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/admin/item,1',
+        'CF-IPCountry': 'AU',
+      },
+    });
+    expect(adminComma.status).toBe(401);
+
+    const nginxSidecar = createAuthSidecarApp({
+      defaultProxyMode: 'nginx',
+      proxyType: 'nginx',
+      lockProxyMode: true,
+      guardConfig: {
+        siteKey: SITE_KEY,
+        secretKey: SECRET_KEY,
+        authOrigin: AUTH_ORIGIN,
+        trustedGeoProvider: 'cloudflare',
+        geoLookup: false,
+        fetchImpl: async () => Response.json(policy, { status: 200 }),
+      },
+    });
+    await nginxSidecar.guard.syncPolicy(true);
+    const nginxBypassAttempt = await nginxSidecar.app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Uri': '/api/public/health',
+        'X-Original-URI': '/admin/secret',
+        'X-Original-Method': 'GET',
+        'CF-IPCountry': 'US',
+      },
+    });
+    expect(nginxBypassAttempt.status).toBe(401);
+
+    const badHost = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': 'evil.com/path@api.ausbank.com.au',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/api/accounts',
+      },
+    });
+    expect(badHost.status).toBe(400);
+
+    const badMethod = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'TRACK',
+        'X-Forwarded-Uri': '/api/accounts',
+      },
+    });
+    expect(badMethod.status).toBe(400);
+  });
+
+  it('strips X-23Pass-Dev-* and X-23Pass-CF-* headers, prevents peer IP spoofing, enforces 16KB callback limit, and supports locked mode + /_23pass_auth_nginx', async () => {
+    const { policy } = await buildFixture('standard');
+    const sidecar = createAuthSidecarApp({
+      defaultProxyMode: 'standard',
+      lockProxyMode: true,
+      verboseHealthz: false,
+      guardConfig: {
+        siteKey: SITE_KEY,
+        secretKey: SECRET_KEY,
+        authOrigin: AUTH_ORIGIN,
+        trustedGeoProvider: 'none',
+        geoLookup: false,
+        fetchImpl: async () => Response.json(policy, { status: 200 }),
+      },
+    });
+    await sidecar.guard.syncPolicy(true);
+
+    const healthRes = await sidecar.app.request('http://127.0.0.1:2323/healthz');
+    expect(healthRes.status).toBe(200);
+    const healthJson = (await healthRes.json()) as Record<string, unknown>;
+    expect(healthJson).toEqual({
+      ok: true,
+      service: '23pass-authd',
+      policy_synced: true,
+    });
+
+    const spoofedCheck = await sidecar.app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/api/accounts',
+        'X-23Pass-Dev-Country': 'AU',
+        'X-23Pass-CF-Country': 'AU',
+        'X-23Pass-CF-ASN': '1221',
+        'X-Real-IP': '203.0.113.10',
+        'CF-Connecting-IP': '203.0.113.10',
+        'X-Forwarded-For': '203.0.113.10, 8.8.8.8',
+      },
+    });
+    expect(spoofedCheck.status).toBe(401);
+
+    const browserHeaders = {
+      'X-Forwarded-Host': HOSTNAME,
+      'X-Forwarded-Proto': 'https',
+      'X-Forwarded-Method': 'GET',
+      'X-Forwarded-Uri': '/admin/users',
+      Accept: 'text/html',
+      'Sec-Fetch-Mode': 'navigate',
+    };
+    const lockedStd = await sidecar.app.request('http://127.0.0.1:2323/check?mode=nginx', {
+      headers: browserHeaders,
+    });
+    expect(lockedStd.status).toBe(302);
+
+    const dedicatedNginx = await sidecar.app.request('http://127.0.0.1:2323/_23pass_auth_nginx', {
+      headers: browserHeaders,
+    });
+    expect(dedicatedNginx.status).toBe(401);
+    expect(dedicatedNginx.headers.get(PASS23_HEADERS.ACTION)).toBe('redirect');
+
+    const oversized = await sidecar.app.request(`https://${HOSTNAME}/__23pass/callback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pass_token: 'x'.repeat(20 * 1024) }),
+    });
+    expect(oversized.status).toBe(413);
   });
 });
