@@ -60,6 +60,7 @@ const STRIPPED_INTERNAL_CF_HEADERS = new Set<string>([
   'x-23pass-cf-country',
   'x-23pass-cf-asn',
   'x-23pass-cf-city',
+  'x-23pass-cf-au-vpn',
 ]);
 
 class InvalidForwardedRequestError extends Error {
@@ -108,7 +109,12 @@ function isValidForwardedHost(host: string): boolean {
 
 function sanitizeForwardedUri(rawUri: string): string {
   const trimmed = rawUri.trim();
-  if (!trimmed) return '/';
+  if (!trimmed) {
+    throw new InvalidForwardedRequestError(
+      'missing_forwarded_uri',
+      'Missing forwarded URI header.',
+    );
+  }
   if (/[\x00-\x1f\x7f]/.test(trimmed)) {
     throw new InvalidForwardedRequestError(
       'invalid_forwarded_uri',
@@ -255,6 +261,10 @@ function reconstructOriginalRequest(
   trustedProxyHops = 1,
 ): { request: Request; peerIp?: string } {
   const rawHeaders = incoming.headers;
+  const incomingUrl = new URL(incoming.url);
+  const envoyPathFallback = incomingUrl.pathname.startsWith('/check/')
+    ? `${incomingUrl.pathname.slice('/check'.length)}${incomingUrl.search}`
+    : '';
 
   let rawMethod = '';
   let rawUri = '';
@@ -263,23 +273,41 @@ function reconstructOriginalRequest(
     rawUri = pickRawHeaderValue(rawHeaders, ['X-Original-URI']);
   } else if (proxyType === 'envoy') {
     rawMethod = incoming.method || 'GET';
-    rawUri = pickRawHeaderValue(rawHeaders, ['X-Envoy-Original-Path']);
+    rawUri = pickRawHeaderValue(rawHeaders, ['X-Envoy-Original-Path']) || envoyPathFallback;
   } else if (proxyType === 'traefik' || proxyType === 'caddy') {
     rawMethod = pickRightmostHeaderValue(rawHeaders, ['X-Forwarded-Method']) || incoming.method || 'GET';
     rawUri = pickRawHeaderValue(rawHeaders, ['X-Forwarded-Uri']);
   } else {
-    rawMethod =
-      pickRightmostHeaderValue(rawHeaders, ['X-Forwarded-Method', 'X-Original-Method']) ||
-      incoming.method ||
-      'GET';
+    // In `auto` mode, fail closed if conflicting proxy method or URI headers are present simultaneously
+    // (prevents NGINX/Envoy auth bypass via client-injected `X-Forwarded-Uri: /` + `X-Forwarded-Method: GET`).
+    const autoMethodCandidates = ['X-Forwarded-Method', 'X-Original-Method']
+      .map((name) => pickRightmostHeaderValue(rawHeaders, [name]).trim().toUpperCase())
+      .filter(Boolean);
+    if (new Set(autoMethodCandidates).size > 1) {
+      throw new InvalidForwardedRequestError(
+        'conflicting_forwarded_headers',
+        'Conflicting forwarded HTTP method headers detected in auto proxy mode.',
+      );
+    }
+    rawMethod = autoMethodCandidates[0] || incoming.method || 'GET';
+
     // Never split URI headers on `,` (CRIT-09: commas are valid URI characters and splitting lets
     // attackers smuggle `/public, /admin` past auth checks).
-    rawUri = pickRawHeaderValue(rawHeaders, [
+    const autoUriCandidates = [
       'X-Forwarded-Uri',
       'X-Original-URI',
       'X-Original-Url',
       'X-Envoy-Original-Path',
-    ]);
+    ]
+      .map((name) => rawHeaders.get(name)?.trim() ?? '')
+      .filter(Boolean);
+    if (new Set(autoUriCandidates).size > 1) {
+      throw new InvalidForwardedRequestError(
+        'conflicting_forwarded_headers',
+        'Conflicting forwarded URI headers detected in auto proxy mode.',
+      );
+    }
+    rawUri = autoUriCandidates[0] || envoyPathFallback;
   }
 
   const method = rawMethod.trim().toUpperCase();
@@ -448,6 +476,22 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
     }
 
     const sanitizedHeaders = sanitizeIncomingHeaders(c.req.raw.headers, allowDevHeaders);
+    // Canonicalize X-Forwarded-Host / X-Forwarded-Proto using the rightmost trusted proxy hop
+    // so appended client-supplied leftmost values cannot downgrade __Host- Secure cookies.
+    const rightmostFwdHost = pickRightmostHeaderValue(sanitizedHeaders, ['X-Forwarded-Host']);
+    if (rightmostFwdHost && isValidForwardedHost(rightmostFwdHost)) {
+      sanitizedHeaders.set('X-Forwarded-Host', rightmostFwdHost);
+    } else {
+      sanitizedHeaders.delete('X-Forwarded-Host');
+    }
+    const rightmostFwdProto = pickRightmostHeaderValue(sanitizedHeaders, [
+      'X-Forwarded-Proto',
+    ]).toLowerCase();
+    if (rightmostFwdProto === 'http' || rightmostFwdProto === 'https') {
+      sanitizedHeaders.set('X-Forwarded-Proto', rightmostFwdProto);
+    } else {
+      sanitizedHeaders.delete('X-Forwarded-Proto');
+    }
     const method = c.req.raw.method.toUpperCase();
     const sanitizedReq = new Request(c.req.raw.url, {
       method,
@@ -548,8 +592,9 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
     return resp;
   };
 
-  // Standard external auth endpoints for Traefik, Caddy, Envoy/Istio, and NGINX
+  // Standard external auth endpoints for Traefik, Caddy, Envoy/Istio (`path_prefix: /check`), and NGINX
   app.all('/check', (c) => handleAuthCheck(c));
+  app.all('/check/*', (c) => handleAuthCheck(c));
   app.all('/_23pass_auth', (c) => handleAuthCheck(c));
   app.all('/_23pass_auth_nginx', (c) => handleAuthCheck(c, 'nginx'));
 

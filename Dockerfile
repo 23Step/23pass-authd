@@ -3,7 +3,7 @@
 # Drop in next to NGINX, Traefik, Caddy, Envoy/Istio, or Kong — zero app code.
 # =============================================================================
 
-FROM node:22-slim AS builder
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS builder
 WORKDIR /app
 
 COPY package.json tsconfig.json tsconfig.build.json ./
@@ -12,7 +12,7 @@ RUN npm install --ignore-scripts
 COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
-FROM node:22-slim AS runtime
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS runtime
 LABEL org.opencontainers.image.source="https://github.com/23Step/23pass-authd"
 LABEL org.opencontainers.image.description="Official 23Pass Zero-Code Reverse Proxy & API Gateway Auth Sidecar (NGINX, Traefik, Caddy, Envoy/Istio)"
 LABEL org.opencontainers.image.licenses="MIT"

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.0 — 2026-12-21
+
+- Upgraded `@23pass/node` dependency to `^2.5.0` (Route Guard edge `X-23Pass-CF-AU-VPN` detection, opt-in `failClosedOnGeoLookupError`, and security hardening).
+- Hardened proxy header reconstruction: fails closed (`400`) on conflicting forwarded URI/method headers in `auto` mode or missing forwarded URIs, strips client-injected `X-23Pass-CF-AU-VPN`, and canonicalizes rightmost `X-Forwarded-Host`/`X-Forwarded-Proto` on `/__23pass/callback`.
+- Added `/check/*` wildcard routing for Envoy/Istio `ext_authz` (`path_prefix: /check`) and documented `/readyz`, `PASS23_PROXY_TYPE`, and `PASS23_LOCK_PROXY_MODE` in README.
+- Pinned Docker base images to digest-verified `node:22-slim` for supply-chain reproducibility.
+
 ## 2.4.0 — 2026-12-18
 
 - Added dedicated `/readyz` readiness endpoint (returns `503` until initial policy sync completes), minimal production `/healthz` output (`verboseHealthz` defaults off in production), and graceful `SIGTERM`/`SIGINT` server draining.

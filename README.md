@@ -1,6 +1,6 @@
-# 23Pass Auth Sidecar (`23pass-authd`)
+# 23Pass™ Auth Sidecar (`23pass-authd`)
 
-Zero-code reverse-proxy & API gateway authentication sidecar for **[23Pass](https://23pass.com.au)**.
+Zero-code reverse-proxy & API gateway authentication sidecar for **[23Pass™](https://23pass.com.au)**.
 Protects any HTTP/gRPC backend, legacy monolith, microservice fleet, or self-hosted tool (Grafana, Jenkins, Apache Guacamole, pgAdmin, vendor ERPs) behind **NGINX**, **Traefik**, **Caddy**, or **Envoy/Istio** with **zero application code changes**.
 
 Public repository: [https://github.com/23Step/23pass-authd](https://github.com/23Step/23pass-authd) · Container image: `ghcr.io/23step/23pass-authd:latest` · npm: `@23pass/authd`
@@ -9,7 +9,7 @@ Public repository: [https://github.com/23Step/23pass-authd](https://github.com/2
 
 | Path | Role |
 | --- | --- |
-| `ANY /check` (alias `/_23pass_auth`) | External auth subrequest endpoint for Traefik `forwardAuth`, Caddy `forward_auth`, and Envoy/Istio `ext_authz`. |
+| `ANY /check` & `/check/*` (alias `/_23pass_auth`) | External auth subrequest endpoint for Traefik `forwardAuth`, Caddy `forward_auth`, and Envoy/Istio `ext_authz` (`path_prefix: /check`). |
 | `ANY /_23pass_auth_nginx` | Dedicated NGINX `auth_request` endpoint (returns `401` + `X-23Pass-Redirect` even when `PASS23_LOCK_PROXY_MODE=true`). |
 | `ANY /__23pass/callback` | Route `/__23pass/callback` directly here from your proxy for offline `ML-DSA-87` cookie sealing, `X-23Pass-Token` JSON exchange (16 KiB body cap), and 23Pass Dashboard signed health probes. |
 | `GET /readyz` | Kubernetes / Docker readiness probe — returns `503` until initial policy sync completes, then `200`. |

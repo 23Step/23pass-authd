@@ -238,6 +238,7 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     expect(okRes.headers.get(PASS23_HEADERS.USER_ID)).toBe('usr_au_engineer_01');
     expect(okRes.headers.get(PASS23_HEADERS.STRENGTH)).toBe('standard');
 
+    // Same token via Authorization: Bearer
     const bearerRes = await app.request('http://127.0.0.1:2323/check', {
       headers: {
         'X-Forwarded-Host': HOSTNAME,
@@ -251,6 +252,7 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     expect(bearerRes.status).toBe(200);
     expect(bearerRes.headers.get(PASS23_HEADERS.DECISION)).toBe('verified_token');
 
+    // Replayed from overseas IP -> revoked with JSON 401
     const jumpedRes = await app.request('http://127.0.0.1:2323/check', {
       headers: {
         'X-Forwarded-Host': HOSTNAME,
@@ -302,6 +304,7 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     expect(exchangeBody.user_id).toBe('usr_mobile_api_42');
     expect(exchangeBody.kyc_strength).toBe('strong');
 
+    // Signed Dashboard Integration Probe works via sidecar callback
     const probeChallenge = await createProbeChallenge(SECRET_KEY);
     const probeRes = await app.request(`https://${HOSTNAME}/__23pass/callback`, {
       method: 'GET',
@@ -482,7 +485,7 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
       },
     });
     expect(spoofedRes.status).toBe(200);
-    // Always emits explicit '0' / '' values so downstream reverse proxies overwrite spoofed client headers
+    // Always emits explicit '0' / '' values so downstream reverse proxies overwrite spoofed client headers (HIGH-18)
     expect(spoofedRes.headers.get(PASS23_HEADERS.HARDWARE_KEY)).toBe('0');
     expect(spoofedRes.headers.get(PASS23_HEADERS.BREAK_GLASS_CODE)).toBe('');
     expect(spoofedRes.headers.get(PASS23_HEADERS.MONITOR_WOULD_GATE)).toBe('0');
@@ -535,9 +538,10 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     expect(opts.proxyType).toBe('auto');
   });
 
-  it('prevents forward-auth bypass via comma-split URIs, proxyType mismatch, bad host, and invalid method', async () => {
+  it('prevents forward-auth bypass via comma-split URIs, proxyType mismatch, bad host, and invalid method (CRIT-09)', async () => {
     const { app, policy } = await buildFixture('standard');
 
+    // 1. Comma in URI must NOT be split so `/api/public/health,/admin/secret` cannot impersonate bypass path
     const commaBypass = await app.request('http://127.0.0.1:2323/check', {
       headers: {
         'X-Forwarded-Host': HOSTNAME,
@@ -547,8 +551,10 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
         'CF-IPCountry': 'US',
       },
     });
+    // Not treated as `/api/public/health` bypass
     expect(commaBypass.headers.get(PASS23_HEADERS.DECISION)).not.toBe('bypass_path');
 
+    // 2. Comma inside `/admin/item,1` still matches `/admin/*` and requires auth (not split away!)
     const adminComma = await app.request('http://127.0.0.1:2323/check', {
       headers: {
         'X-Forwarded-Host': HOSTNAME,
@@ -560,6 +566,7 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     });
     expect(adminComma.status).toBe(401);
 
+    // 3. Explicit proxyType='nginx' ignores spoofed X-Forwarded-Uri and reads ONLY X-Original-URI
     const nginxSidecar = createAuthSidecarApp({
       defaultProxyMode: 'nginx',
       proxyType: 'nginx',
@@ -586,6 +593,7 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     });
     expect(nginxBypassAttempt.status).toBe(401);
 
+    // 4. Malformed forwarded host and unsupported method return 400 (never 500)
     const badHost = await app.request('http://127.0.0.1:2323/check', {
       headers: {
         'X-Forwarded-Host': 'evil.com/path@api.ausbank.com.au',
@@ -607,7 +615,7 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     expect(badMethod.status).toBe(400);
   });
 
-  it('strips X-23Pass-Dev-* and X-23Pass-CF-* headers, prevents peer IP spoofing, enforces 16KB callback limit, and supports locked mode + /_23pass_auth_nginx', async () => {
+  it('strips X-23Pass-Dev-* and X-23Pass-CF-* headers, prevents peer IP spoofing, enforces 16KB callback limit, and supports locked mode + /_23pass_auth_nginx (CRIT-10, HIGH-17, HIGH-18, MED-18)', async () => {
     const { policy } = await buildFixture('standard');
     const sidecar = createAuthSidecarApp({
       defaultProxyMode: 'standard',
@@ -624,6 +632,7 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     });
     await sidecar.guard.syncPolicy(true);
 
+    // 1. Minimal /healthz when verboseHealthz is false (production default)
     const healthRes = await sidecar.app.request('http://127.0.0.1:2323/healthz');
     expect(healthRes.status).toBe(200);
     const healthJson = (await healthRes.json()) as Record<string, unknown>;
@@ -633,6 +642,8 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
       policy_synced: true,
     });
 
+    // 2. Spoofed X-23Pass-Dev-Country, X-23Pass-CF-Country, X-Real-IP, CF-Connecting-IP, and XFF[0]
+    // cannot bypass gating or ip_allowlist (203.0.113.10) when real rightmost XFF is 8.8.8.8
     const spoofedCheck = await sidecar.app.request('http://127.0.0.1:2323/check', {
       headers: {
         'X-Forwarded-Host': HOSTNAME,
@@ -649,6 +660,7 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     });
     expect(spoofedCheck.status).toBe(401);
 
+    // 3. Locked mode ignores `?mode=nginx` on /check, while `/_23pass_auth_nginx` serves nginx mode
     const browserHeaders = {
       'X-Forwarded-Host': HOSTNAME,
       'X-Forwarded-Proto': 'https',
@@ -668,11 +680,79 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     expect(dedicatedNginx.status).toBe(401);
     expect(dedicatedNginx.headers.get(PASS23_HEADERS.ACTION)).toBe('redirect');
 
+    // 4. Oversized callback body (>16 KB) rejected with 413
     const oversized = await sidecar.app.request(`https://${HOSTNAME}/__23pass/callback`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pass_token: 'x'.repeat(20 * 1024) }),
     });
     expect(oversized.status).toBe(413);
+  });
+
+  it('fails closed on conflicting/missing URI headers in auto mode, supports Envoy /check/* fallback, strips X-23Pass-CF-AU-VPN, and uses rightmost X-Forwarded-Host on callback', async () => {
+    const { app } = await buildFixture('standard');
+
+    // 1. Conflicting X-Forwarded-Uri vs X-Original-URI in auto mode fails closed (400)
+    const conflictRes = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Uri': '/public',
+        'X-Original-URI': '/admin/users',
+        'CF-IPCountry': 'AU',
+      },
+    });
+    expect(conflictRes.status).toBe(400);
+    const conflictBody = (await conflictRes.json()) as { error?: string };
+    expect(conflictBody.error).toBe('conflicting_forwarded_headers');
+
+    // 2. Missing forwarded URI fails closed (400) instead of falling back to '/'
+    const missingUriRes = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'CF-IPCountry': 'AU',
+      },
+    });
+    expect(missingUriRes.status).toBe(400);
+    const missingBody = (await missingUriRes.json()) as { error?: string };
+    expect(missingBody.error).toBe('missing_forwarded_uri');
+
+    // 3. Envoy path_prefix (/check/admin/users) reconstructs /admin/users without X-Envoy-Original-Path
+    const envoyRes = await app.request('http://127.0.0.1:2323/check/admin/users', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'CF-IPCountry': 'US',
+        Accept: 'application/json',
+      },
+    });
+    expect(envoyRes.status).toBe(401);
+
+    // 4. Client-injected X-23Pass-CF-AU-VPN: 1 is stripped so it cannot cause DoS against clean AU traffic
+    const strippedVpnRes = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/api/accounts',
+        'CF-IPCountry': 'AU',
+        'X-23Pass-CF-AU-VPN': '1',
+      },
+    });
+    expect(strippedVpnRes.status).toBe(200);
+    expect(strippedVpnRes.headers.get(PASS23_HEADERS.DECISION)).toBe('domestic_fastpath');
+
+    // 5. Callback with comma-chained X-Forwarded-Host/Proto uses rightmost trusted value
+    const cbBad = await app.request('http://127.0.0.1:2323/__23pass/callback', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Host': `localhost, ${HOSTNAME}`,
+        'X-Forwarded-Proto': 'http, https',
+      },
+      body: JSON.stringify({}),
+    });
+    expect(cbBad.status).toBe(400);
   });
 });
