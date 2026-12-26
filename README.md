@@ -1,6 +1,6 @@
 # 23Pass™ Auth Sidecar (`23pass-authd`)
 
-Zero-code reverse-proxy & API gateway authentication sidecar for **[23Pass™](https://23pass.com.au)**.
+Zero-code reverse-proxy & API gateway authentication sidecar for **[23Pass™ Site Guard](https://23pass.com.au/site-guard)** (Route Guard mode).
 Protects any HTTP/gRPC backend, legacy monolith, microservice fleet, or self-hosted tool (Grafana, Jenkins, Apache Guacamole, pgAdmin, vendor ERPs) behind **NGINX**, **Traefik**, **Caddy**, or **Envoy/Istio** with **zero application code changes**.
 
 Public repository: [https://github.com/23Step/23pass-authd](https://github.com/23Step/23pass-authd) · Container image: `ghcr.io/23step/23pass-authd:latest` · npm: `@23pass/authd`
