@@ -46,6 +46,6 @@
     "@noble/post-quantum": "^0.8.0",
     "@types/node": "^22.15.0",
     "typescript": "^5.8.3",
-    "vitest": "^4.1.12"
+    "vitest": "^5.1.2"
   }
 }
