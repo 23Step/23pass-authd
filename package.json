@@ -40,7 +40,7 @@
   "dependencies": {
     "@23pass/node": "^2.6.0",
     "@hono/node-server": "^2.1.13",
-    "hono": "^4.7.9"
+    "hono": "^5.0.5"
   },
   "devDependencies": {
     "@noble/post-quantum": "^0.8.0",
