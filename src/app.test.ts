@@ -755,4 +755,249 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     });
     expect(cbBad.status).toBe(400);
   });
+
+  it('rejects conflicting X-Envoy-Original-Path vs /check/<path> in envoy proxyType (HIGH-09)', async () => {
+    const { policy } = await buildFixture('standard');
+    const envoySidecar = createAuthSidecarApp({
+      defaultProxyMode: 'standard',
+      proxyType: 'envoy',
+      defaultHostname: HOSTNAME,
+      guardConfig: {
+        siteKey: SITE_KEY,
+        secretKey: SECRET_KEY,
+        authOrigin: AUTH_ORIGIN,
+        trustedGeoProvider: 'cloudflare',
+        geoLookup: false,
+        fetchImpl: async () => Response.json(policy, { status: 200 }),
+      },
+    });
+    await envoySidecar.guard.syncPolicy(true);
+
+    const conflictRes = await envoySidecar.app.request('http://127.0.0.1:2323/check/admin/users', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Envoy-Original-Path': '/public',
+        'CF-IPCountry': 'AU',
+      },
+    });
+    expect(conflictRes.status).toBe(400);
+    expect(((await conflictRes.json()) as { error?: string }).error).toBe(
+      'conflicting_forwarded_headers',
+    );
+
+    const matchingRes = await envoySidecar.app.request('http://127.0.0.1:2323/check/admin/users', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Envoy-Original-Path': '/admin/users',
+        'CF-IPCountry': 'AU',
+      },
+    });
+    expect(matchingRes.status).toBe(401);
+
+    const headerOnlyRes = await envoySidecar.app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Envoy-Original-Path': '/admin/users',
+        'CF-IPCountry': 'AU',
+      },
+    });
+    expect(headerOnlyRes.status).toBe(401);
+  });
+
+  it('mirrors multi-Set-Cookie values onto dedicated single-value X-23Pass-* headers in NGINX mode (MED-12)', async () => {
+    const keys = generateTestMlDsa87Bundle();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const policy: SdkPolicySnapshot = {
+      version: 1,
+      site_key: SITE_KEY,
+      hostname: HOSTNAME,
+      display_name: 'AusBank API',
+      status: 'active',
+      mode: 'enforce',
+      route_strategy: 'protect_listed',
+      protected_routes: [
+        { pattern: '/admin/*', methods: [], gate_policy: 'all_traffic', min_identity_strength: 'standard' },
+        { pattern: '/public-au/*', methods: [], gate_policy: 'foreign_only', min_identity_strength: 'lite' },
+      ],
+      gate_policy: 'foreign_only',
+      min_identity_strength: 'standard',
+      session_ttl_days: 30,
+      block_au_vpns: true,
+      allow_verified_bots: false,
+      fail_open: false,
+      allowed_bot_categories: [],
+      bypass_paths: [],
+      ip_allowlist: [],
+      auth_origin: AUTH_ORIGIN,
+      jwks: keys.jwks as { keys: Array<Record<string, unknown>> },
+      au_vpn_asns: [9009],
+      revoked_users: { usr_revoked_nginx: nowSec },
+      updated_at: new Date().toISOString(),
+    };
+
+    const sidecar = createAuthSidecarApp({
+      defaultProxyMode: 'nginx',
+      lockProxyMode: true,
+      defaultHostname: HOSTNAME,
+      guardConfig: {
+        siteKey: SITE_KEY,
+        secretKey: SECRET_KEY,
+        authOrigin: AUTH_ORIGIN,
+        trustedGeoProvider: 'cloudflare',
+        geoLookup: false,
+        fetchImpl: async () => Response.json(policy, { status: 200 }),
+      },
+    });
+    await sidecar.guard.syncPolicy(true);
+
+    const sealed = await sealEdgeSessionToken(
+      {
+        iss: AUTH_ORIGIN,
+        sub: 'usr_revoked_nginx',
+        aud: HOSTNAME,
+        iat: nowSec - 10,
+        exp: nowSec + 3600,
+        jti: 'jti_rev_nginx_1',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'AU',
+        token_use: 'session',
+      },
+      SECRET_KEY,
+    );
+
+    const navRes = await sidecar.app.request('http://127.0.0.1:2323/_23pass_auth_nginx', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/admin/dashboard',
+        Accept: 'text/html',
+        'CF-IPCountry': 'AU',
+        Cookie: `__Host-23pass_session=${sealed}`,
+      },
+    });
+    expect(navRes.status).toBe(401);
+    const clearProd = navRes.headers.get('X-23Pass-Clear-Cookie-Prod') ?? '';
+    const stateHdr = navRes.headers.get('X-23Pass-Set-Cookie-State') ?? '';
+    expect(clearProd).toContain('__Host-23pass_session=;');
+    expect(clearProd).toContain('Max-Age=0');
+    expect(stateHdr).toContain('__Host-23pass_cb_state=');
+    const allSetCookies = navRes.headers.getSetCookie();
+    expect(allSetCookies.some((c) => c.startsWith('__Host-23pass_session=;'))).toBe(true);
+    expect(allSetCookies.some((c) => c.startsWith('__Host-23pass_cb_state='))).toBe(true);
+
+    const apiRes = await sidecar.app.request('http://127.0.0.1:2323/_23pass_auth_nginx', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'POST',
+        'X-Forwarded-Uri': '/admin/action',
+        Accept: 'application/json',
+        'CF-IPCountry': 'AU',
+        Cookie: `__Host-23pass_session=${sealed}`,
+      },
+    });
+    expect(apiRes.status).toBe(401);
+    expect(apiRes.headers.get('X-23Pass-Clear-Cookie-Prod')).toContain('__Host-23pass_session=;');
+
+    const allowClearRes = await sidecar.app.request('http://127.0.0.1:2323/_23pass_auth_nginx', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/public-au/news',
+        Accept: 'text/html',
+        'CF-IPCountry': 'AU',
+        Cookie: `__Host-23pass_session=${sealed}`,
+      },
+    });
+    expect(allowClearRes.status).toBe(200);
+    expect(allowClearRes.headers.get('X-23Pass-Clear-Cookie-Prod')).toContain('__Host-23pass_session=;');
+  });
+
+  it('strictly honors trustedProxyHops without walking left into untrusted XFF and strips ports in IP normalization (LOW-04)', async () => {
+    const { extractForwardedPeerIp, isPrivateIpLiteral } = await import('./app.js');
+    const { policy } = await buildFixture('standard');
+
+    expect(isPrivateIpLiteral('10.0.0.5:44321')).toBe(true);
+    expect(isPrivateIpLiteral('192.168.1.10:8080')).toBe(true);
+    expect(isPrivateIpLiteral('[::1]:8443')).toBe(true);
+    expect(isPrivateIpLiteral('[fe80::1]:443')).toBe(true);
+    expect(isPrivateIpLiteral('[::ffff:10.0.0.1]:9000')).toBe(true);
+    expect(isPrivateIpLiteral('203.0.113.10:54321')).toBe(false);
+    expect(isPrivateIpLiteral('[2001:4860:4860::8888]:443')).toBe(false);
+
+    const spoofedHeaders = new Headers({
+      'X-Forwarded-For': '203.0.113.10, 10.0.0.5:51234',
+    });
+    expect(extractForwardedPeerIp(spoofedHeaders, 'none', 1)).toBe('10.0.0.5');
+    expect(extractForwardedPeerIp(spoofedHeaders, 'none', 2)).toBe('203.0.113.10');
+
+    const sidecar = createAuthSidecarApp({
+      defaultProxyMode: 'standard',
+      trustedProxyHops: 1,
+      guardConfig: {
+        siteKey: SITE_KEY,
+        secretKey: SECRET_KEY,
+        authOrigin: AUTH_ORIGIN,
+        trustedGeoProvider: 'none',
+        geoLookup: false,
+        fetchImpl: async () => Response.json(policy, { status: 200 }),
+      },
+    });
+    await sidecar.guard.syncPolicy(true);
+
+    const bypassAttempt = await sidecar.app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/api/accounts',
+        'X-Forwarded-For': '203.0.113.10, 10.0.0.5:51234',
+        'X-Real-IP': '203.0.113.10',
+      },
+    });
+    expect(bypassAttempt.status).toBe(401);
+  });
+
+  it('supports PASS23_LOCK_PROXY_MODE env var alongside PASS23_ALLOW_QUERY_MODE (INFO-04)', async () => {
+    const { loadAuthSidecarOptionsFromEnv } = await import('./app.js');
+
+    expect(
+      loadAuthSidecarOptionsFromEnv({
+        PASS23_SITE_KEY: SITE_KEY,
+        PASS23_SECRET_KEY: SECRET_KEY,
+      }).lockProxyMode,
+    ).toBe(true);
+
+    expect(
+      loadAuthSidecarOptionsFromEnv({
+        PASS23_SITE_KEY: SITE_KEY,
+        PASS23_SECRET_KEY: SECRET_KEY,
+        PASS23_LOCK_PROXY_MODE: 'false',
+      }).lockProxyMode,
+    ).toBe(false);
+
+    expect(
+      loadAuthSidecarOptionsFromEnv({
+        PASS23_SITE_KEY: SITE_KEY,
+        PASS23_SECRET_KEY: SECRET_KEY,
+        PASS23_LOCK_PROXY_MODE: 'true',
+      }).lockProxyMode,
+    ).toBe(true);
+
+    expect(
+      loadAuthSidecarOptionsFromEnv({
+        PASS23_SITE_KEY: SITE_KEY,
+        PASS23_SECRET_KEY: SECRET_KEY,
+        PASS23_ALLOW_QUERY_MODE: 'true',
+      }).lockProxyMode,
+    ).toBe(false);
+  });
 });

@@ -151,10 +151,38 @@ function sanitizeIncomingHeaders(
   return cleanHeaders;
 }
 
-function isPrivateIpLiteral(raw: string): boolean {
-  const s = raw.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/^::ffff:/, '');
+function normalizeIpLiteral(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx > 1) {
+      const rest = trimmed.slice(closeIdx + 1);
+      if (rest === '' || /^:\d{1,5}$/.test(rest)) {
+        return trimmed.slice(1, closeIdx);
+      }
+    }
+  }
+  const v4Port = /^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d{1,5}$/.exec(trimmed);
+  if (v4Port) {
+    return v4Port[1]!;
+  }
+  return trimmed;
+}
+
+export function isPrivateIpLiteral(raw: string): boolean {
+  const s = normalizeIpLiteral(raw).toLowerCase().replace(/^::ffff:/, '');
   if (!s) return true;
-  if (s === '::1' || s === '::' || s.startsWith('fc') || s.startsWith('fd') || s.startsWith('fe8') || s.startsWith('fe9') || s.startsWith('fea') || s.startsWith('feb')) {
+  if (
+    s === '::1' ||
+    s === '::' ||
+    s.startsWith('fc') ||
+    s.startsWith('fd') ||
+    s.startsWith('fe8') ||
+    s.startsWith('fe9') ||
+    s.startsWith('fea') ||
+    s.startsWith('feb')
+  ) {
     return true;
   }
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
@@ -169,14 +197,23 @@ function isPrivateIpLiteral(raw: string): boolean {
   return false;
 }
 
-function extractForwardedPeerIp(
+function isPinnedCdnGeoProvider(provider: TrustedGeoProvider | undefined): boolean {
+  return (
+    provider === 'cloudflare' ||
+    provider === 'vercel' ||
+    provider === 'cloudfront' ||
+    provider === 'gcp'
+  );
+}
+
+export function extractForwardedPeerIp(
   headers: Headers,
   trustedGeoProvider: TrustedGeoProvider | undefined,
   trustedProxyHops = 1,
 ): string | undefined {
   // Only trust CF-Connecting-IP when explicitly deployed behind Cloudflare.
   if (trustedGeoProvider === 'cloudflare') {
-    const cfIp = headers.get('CF-Connecting-IP')?.trim();
+    const cfIp = normalizeIpLiteral(headers.get('CF-Connecting-IP') ?? '');
     if (cfIp) return cfIp;
     return undefined;
   }
@@ -188,23 +225,17 @@ function extractForwardedPeerIp(
   ) {
     return undefined;
   }
-  // Otherwise pick the rightmost untrusted public IP from X-Forwarded-For
-  // (honoring trustedProxyHops; never trust X-Real-IP / CF-Connecting-IP / attacker-prepended XFF[0]).
+  // Strictly honor trustedProxyHops from the right of X-Forwarded-For without walking further left
+  // into untrusted client-supplied entries (never trust X-Real-IP / CF-Connecting-IP / XFF[0]; LOW-04).
   const xff = headers.get('X-Forwarded-For')?.trim();
   if (xff) {
     const parts = xff
       .split(',')
-      .map((s) => s.trim())
+      .map((s) => normalizeIpLiteral(s))
       .filter(Boolean);
     if (parts.length > 0) {
-      const startIdx = Math.max(0, parts.length - Math.max(1, trustedProxyHops));
-      let fallback: string | undefined;
-      for (let i = startIdx; i >= 0; i--) {
-        const candidate = parts[i]!;
-        if (!isPrivateIpLiteral(candidate)) return candidate;
-        if (!fallback) fallback = candidate;
-      }
-      return fallback;
+      const idx = Math.max(0, parts.length - Math.max(1, trustedProxyHops));
+      return parts[idx];
     }
   }
   return undefined;
@@ -273,23 +304,37 @@ function reconstructOriginalRequest(
     rawUri = pickRawHeaderValue(rawHeaders, ['X-Original-URI']);
   } else if (proxyType === 'envoy') {
     rawMethod = incoming.method || 'GET';
-    rawUri = pickRawHeaderValue(rawHeaders, ['X-Envoy-Original-Path']) || envoyPathFallback;
+    const envoyOriginalPath = pickRawHeaderValue(rawHeaders, ['X-Envoy-Original-Path']);
+    if (envoyOriginalPath && envoyPathFallback && envoyOriginalPath !== envoyPathFallback) {
+      throw new InvalidForwardedRequestError(
+        'conflicting_forwarded_headers',
+        'Conflicting Envoy forwarded URI header and /check path detected.',
+      );
+    }
+    rawUri = envoyOriginalPath || envoyPathFallback;
   } else if (proxyType === 'traefik' || proxyType === 'caddy') {
     rawMethod = pickRightmostHeaderValue(rawHeaders, ['X-Forwarded-Method']) || incoming.method || 'GET';
     rawUri = pickRawHeaderValue(rawHeaders, ['X-Forwarded-Uri']);
   } else {
     // In `auto` mode, fail closed if conflicting proxy method or URI headers are present simultaneously
     // (prevents NGINX/Envoy auth bypass via client-injected `X-Forwarded-Uri: /` + `X-Forwarded-Method: GET`).
+    const incomingMethod = (incoming.method || 'GET').trim().toUpperCase();
     const autoMethodCandidates = ['X-Forwarded-Method', 'X-Original-Method']
       .map((name) => pickRightmostHeaderValue(rawHeaders, [name]).trim().toUpperCase())
       .filter(Boolean);
+    if (envoyPathFallback) {
+      // Envoy ext_authz (`/check/<path>`) transmits the original method on the request itself.
+      // Including `incomingMethod` ensures a client-spoofed `X-Original-Method` / `X-Forwarded-Method`
+      // can never override the real HTTP method in `auto` mode.
+      autoMethodCandidates.push(incomingMethod);
+    }
     if (new Set(autoMethodCandidates).size > 1) {
       throw new InvalidForwardedRequestError(
         'conflicting_forwarded_headers',
         'Conflicting forwarded HTTP method headers detected in auto proxy mode.',
       );
     }
-    rawMethod = autoMethodCandidates[0] || incoming.method || 'GET';
+    rawMethod = autoMethodCandidates[0] || incomingMethod;
 
     // Never split URI headers on `,` (CRIT-09: commas are valid URI characters and splitting lets
     // attackers smuggle `/public, /admin` past auth checks).
@@ -301,6 +346,11 @@ function reconstructOriginalRequest(
     ]
       .map((name) => rawHeaders.get(name)?.trim() ?? '')
       .filter(Boolean);
+    if (envoyPathFallback) {
+      // Include Envoy's `/check/<path>` fallback in the URI conflict set so client-injected
+      // `X-Forwarded-Uri` / `X-Original-URI` headers can never override the Envoy target path.
+      autoUriCandidates.push(envoyPathFallback);
+    }
     if (new Set(autoUriCandidates).size > 1) {
       throw new InvalidForwardedRequestError(
         'conflicting_forwarded_headers',
@@ -360,6 +410,14 @@ function reconstructOriginalRequest(
     );
   }
 
+  const peerIp = extractForwardedPeerIp(rawHeaders, trustedGeoProvider, trustedProxyHops);
+  if (!isPinnedCdnGeoProvider(trustedGeoProvider)) {
+    // Strip raw X-Forwarded-For / X-Real-IP after extracting the hop-bounded peerIp so
+    // Pass23Guard never walks further left into untrusted client-prepended entries (LOW-04).
+    cleanHeaders.delete('X-Forwarded-For');
+    cleanHeaders.delete('X-Real-IP');
+  }
+
   const reconstructed = new Request(targetUrl.toString(), {
     method,
     headers: cleanHeaders,
@@ -367,7 +425,7 @@ function reconstructOriginalRequest(
 
   return {
     request: reconstructed,
-    peerIp: extractForwardedPeerIp(rawHeaders, trustedGeoProvider, trustedProxyHops),
+    peerIp,
   };
 }
 
@@ -385,6 +443,37 @@ function applyContextHeaders(target: Headers, ctx: Pass23RequestContext): void {
   target.set(PASS23_HEADERS.FAIL_OPEN, ctx.failOpenState ?? '');
   target.set(PASS23_HEADERS.FAIL_OPEN_REASON, ctx.failOpenReason ?? '');
   target.set('Cache-Control', 'no-store');
+}
+
+/**
+ * Mirrors each `Set-Cookie` header onto a dedicated single-value `X-23Pass-*` header in NGINX
+ * `auth_request` mode because NGINX `$upstream_http_set_cookie` only captures the first `Set-Cookie`
+ * value when multiple cookies (e.g. clearing a revoked session + setting callback state) are emitted (MED-12).
+ */
+function mirrorNginxSetCookieHeaders(target: Headers, cookies: readonly string[]): void {
+  for (const raw of cookies) {
+    const cookie = raw.trim();
+    if (!cookie) continue;
+    const isClearing = /(?:^|;\s*)Max-Age=0(?:\s*;|$)/i.test(cookie);
+    if (
+      cookie.startsWith('__Host-23pass_cb_state=') ||
+      cookie.startsWith('23pass_cb_state=')
+    ) {
+      target.set('X-23Pass-Set-Cookie-State', cookie);
+    } else if (cookie.startsWith('__Host-23pass_session=')) {
+      if (isClearing) {
+        target.set('X-23Pass-Clear-Cookie-Prod', cookie);
+      } else {
+        target.set('X-23Pass-Set-Cookie-Session', cookie);
+      }
+    } else if (cookie.startsWith('23pass_session=')) {
+      if (isClearing) {
+        target.set('X-23Pass-Clear-Cookie-Dev', cookie);
+      } else {
+        target.set('X-23Pass-Set-Cookie-Session', cookie);
+      }
+    }
+  }
 }
 
 export function createAuthSidecarApp(options: AuthSidecarOptions) {
@@ -492,6 +581,11 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
     } else {
       sanitizedHeaders.delete('X-Forwarded-Proto');
     }
+    const peerIp = extractForwardedPeerIp(sanitizedHeaders, trustedGeoProvider, trustedProxyHops);
+    if (!isPinnedCdnGeoProvider(trustedGeoProvider)) {
+      sanitizedHeaders.delete('X-Forwarded-For');
+      sanitizedHeaders.delete('X-Real-IP');
+    }
     const method = c.req.raw.method.toUpperCase();
     const sanitizedReq = new Request(c.req.raw.url, {
       method,
@@ -499,7 +593,6 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
       ...(bodyRead.body !== undefined ? { body: bodyRead.body } : {}),
     });
 
-    const peerIp = extractForwardedPeerIp(sanitizedHeaders, trustedGeoProvider, trustedProxyHops);
     const result = await guard.evaluateRequest(sanitizedReq, {
       trustForwardedHost: true,
       peerIp,
@@ -554,6 +647,9 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
         for (const clearCookie of result.clearCookies) {
           headers.append('Set-Cookie', clearCookie);
         }
+        if (proxyMode === 'nginx') {
+          mirrorNginxSetCookieHeaders(headers, result.clearCookies);
+        }
       }
       return new Response(null, { status: 200, headers });
     }
@@ -562,8 +658,11 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
     // - Traefik / Caddy / Envoy: forward 302 (browser) or 401/403 JSON (API) directly.
     // - NGINX auth_request (`/_23pass_auth_nginx` or `PASS23_PROXY_MODE=nginx`): NGINX only treats
     //   2xx as allow and 401/403 as deny, and ignores 302 Location headers from subrequests.
-    //   Convert 302 into 401 + X-23Pass-Redirect.
+    //   Convert 302 into 401 + X-23Pass-Redirect, and mirror multi-Set-Cookie values onto
+    //   dedicated single-value X-23Pass-* headers (MED-12).
     const resp = result.response;
+    const respSetCookies =
+      typeof resp.headers.getSetCookie === 'function' ? resp.headers.getSetCookie() : [];
     if (proxyMode === 'nginx' && resp.status >= 300 && resp.status < 400) {
       const redirectUrl = resp.headers.get('Location') ?? '';
       const nginxHeaders = new Headers({
@@ -571,11 +670,10 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
         [PASS23_HEADERS.ACTION]: 'redirect',
         [PASS23_HEADERS.REDIRECT]: redirectUrl,
       });
-      if (typeof resp.headers.getSetCookie === 'function') {
-        for (const clearCookie of resp.headers.getSetCookie()) {
-          nginxHeaders.append('Set-Cookie', clearCookie);
-        }
+      for (const sc of respSetCookies) {
+        nginxHeaders.append('Set-Cookie', sc);
       }
+      mirrorNginxSetCookieHeaders(nginxHeaders, respSetCookies);
       return Response.json(
         {
           error: '23pass_verification_required',
@@ -587,6 +685,23 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
           headers: nginxHeaders,
         },
       );
+    }
+
+    if (proxyMode === 'nginx' && respSetCookies.length > 0) {
+      const nginxHeaders = new Headers();
+      resp.headers.forEach((value, key) => {
+        if (key.toLowerCase() === 'set-cookie') return;
+        nginxHeaders.set(key, value);
+      });
+      for (const sc of respSetCookies) {
+        nginxHeaders.append('Set-Cookie', sc);
+      }
+      mirrorNginxSetCookieHeaders(nginxHeaders, respSetCookies);
+      return new Response(resp.body, {
+        status: resp.status,
+        statusText: resp.statusText,
+        headers: nginxHeaders,
+      });
     }
 
     return resp;
@@ -643,7 +758,9 @@ export function loadAuthSidecarOptionsFromEnv(
     ? (rawProxyType as AuthSidecarProxyType)
     : 'auto';
 
-  const lockProxyMode = env.PASS23_ALLOW_QUERY_MODE !== 'true';
+  const rawLockProxyMode = (env.PASS23_LOCK_PROXY_MODE ?? '').trim().toLowerCase();
+  const lockProxyMode =
+    rawLockProxyMode === 'false' ? false : env.PASS23_ALLOW_QUERY_MODE !== 'true';
 
   const parsedDays = env.PASS23_SESSION_DAYS ? Number.parseInt(env.PASS23_SESSION_DAYS, 10) : undefined;
   const sessionDays =

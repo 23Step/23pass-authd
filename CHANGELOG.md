@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.6.0 — 2026-12-26
+
+- Upgraded `@23pass/node` dependency to `^2.6.0` (restored batched route/action metrics with graceful `guard.flushMetrics()` on `SIGTERM`/`SIGINT`, mobile callback state fix, Global Biometric/Country/Email filters, and ReDoS/URL security hardening).
+- Added NGINX multi-`Set-Cookie` mirrored headers (`X-23Pass-Set-Cookie-State`, `X-23Pass-Clear-Cookie-Prod`, `X-23Pass-Clear-Cookie-Dev`, `X-23Pass-Set-Cookie-Session`) on `/_23pass_auth_nginx` so NGINX never drops secondary cookies when clearing a session and setting callback state simultaneously (MED-12).
+- Hardened Envoy `proxyType` to reject conflicting `X-Envoy-Original-Path` vs `/check/<path>` (HIGH-09), strictly honored `PASS23_TRUSTED_PROXY_HOPS` with port-stripped IPv4/IPv6 normalization without walking left into untrusted `X-Forwarded-For` entries (LOW-04), and added explicit `PASS23_LOCK_PROXY_MODE` env var support (INFO-04).
+- Upgraded Docker builds to lockfile-backed `npm ci --ignore-scripts`, corrected `SECURITY.md` for `23pass-authd`, and upgraded dev dependency `vitest` to `^4.1.12`.
+
 ## 2.5.0 — 2026-12-21
 
 - Upgraded `@23pass/node` dependency to `^2.5.0` (Route Guard edge `X-23Pass-CF-AU-VPN` detection, opt-in `failClosedOnGeoLookupError`, and security hardening).

@@ -26,6 +26,7 @@ async function main() {
       new Promise<void>((resolve) => server.close(() => resolve())),
       new Promise<void>((resolve) => setTimeout(resolve, 8_000)),
     ]);
+    await guard.flushMetrics().catch(() => undefined);
     process.exit(0);
   };
   process.on('SIGTERM', () => void shutdown());

@@ -10,7 +10,7 @@ Public repository: [https://github.com/23Step/23pass-authd](https://github.com/2
 | Path | Role |
 | --- | --- |
 | `ANY /check` & `/check/*` (alias `/_23pass_auth`) | External auth subrequest endpoint for Traefik `forwardAuth`, Caddy `forward_auth`, and Envoy/Istio `ext_authz` (`path_prefix: /check`). |
-| `ANY /_23pass_auth_nginx` | Dedicated NGINX `auth_request` endpoint (returns `401` + `X-23Pass-Redirect` even when `PASS23_LOCK_PROXY_MODE=true`). |
+| `ANY /_23pass_auth_nginx` | Dedicated NGINX `auth_request` endpoint (returns `401` + `X-23Pass-Redirect` even when `PASS23_LOCK_PROXY_MODE=true`, and mirrors `Set-Cookie` headers onto single-value `X-23Pass-Set-Cookie-State`, `X-23Pass-Clear-Cookie-Prod`, `X-23Pass-Clear-Cookie-Dev`, and `X-23Pass-Set-Cookie-Session` headers). |
 | `ANY /__23pass/callback` | Route `/__23pass/callback` directly here from your proxy for offline `ML-DSA-87` cookie sealing, `X-23Pass-Token` JSON exchange (16 KiB body cap), and 23Pass Dashboard signed health probes. |
 | `GET /readyz` | Kubernetes / Docker readiness probe — returns `503` until initial policy sync completes, then `200`. |
 | `GET /healthz` | Liveness probe (minimal output in production unless `PASS23_VERBOSE_HEALTHZ=true`). |

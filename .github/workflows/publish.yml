@@ -58,7 +58,7 @@ jobs:
             echo "NPM_TOKEN not configured on 23Step/23pass-authd; skipping npm publish."
           fi
       - if: steps.auth.outputs.configured == 'true'
-        run: npm install
+        run: npm ci
       - if: steps.auth.outputs.configured == 'true'
         run: npm run typecheck && npm test && npm run build
       - if: steps.auth.outputs.configured == 'true'

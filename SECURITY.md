@@ -2,14 +2,14 @@
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in `@23pass/node`, please **do not** open a public GitHub issue.
+If you discover a security vulnerability in `23pass-authd` (`@23pass/authd`), please **do not** open a public GitHub issue.
 
 Instead, report it privately via:
 - **Email:** [security@23pass.com.au](mailto:security@23pass.com.au)
 - **GitHub Private Vulnerability Reporting:** Use the **Security → Advisories → Report a vulnerability** button on this repository.
 
 Please include:
-- Affected package version and runtime (Node.js, Cloudflare Workers, Next.js Edge, etc.)
+- Affected container tag / package version and reverse proxy (NGINX, Traefik, Caddy, Envoy/Istio)
 - Minimal reproduction steps or proof-of-concept
 - Potential impact assessment
 
@@ -17,7 +17,7 @@ We aim to acknowledge reports within 24 hours and provide a remediation timeline
 
 ## Security Model & Threat Boundaries
 
-- **Secret keys (`PASS23_SECRET_KEY`):** Keep strictly server-side in environment variables or platform secrets (e.g. Wrangler secrets, Cloud Run Secret Manager). Never expose in browser bundles.
-- **Session cookies (`v2pqc.`):** Sealed locally using `AES-256-GCM` with per-tenant keys derived via `HKDF-SHA-256` and bound to `(aud, iss)` via AEAD AAD.
-- **Offline callback replay protection:** When verifying `/__23pass/callback` handoff tokens locally using cached JWKS, replay detection uses an in-memory `consumedJtis` cache per process/isolate. For multi-instance deployments requiring globally-atomic one-time redemption, use `verifyPass23Token()` (`POST /api/v1/verify`).
-- **Geo header trust:** When deploying behind a single known CDN or platform, explicitly configure `trustedGeoProvider` (`'cloudflare'`, `'vercel'`, `'cloudfront'`, `'gcp'`, or `'none'`) rather than relying on `'auto'`.
+- **Secret keys (`PASS23_SECRET_KEY`):** Keep strictly server-side in environment variables or platform secret managers. Never expose the sidecar port (`2323`) directly to the public internet — bind to loopback (`127.0.0.1`) or a private pod/bridge network.
+- **Reverse-proxy isolation:** Pin `PASS23_PROXY_TYPE` (`nginx`, `traefik`, `caddy`, `envoy`), keep `PASS23_LOCK_PROXY_MODE=true` (the default), set `PASS23_TRUSTED_PROXY_HOPS` accurately, and overwrite all `X-23Pass-*` headers in your reverse proxy config before forwarding upstream so clients cannot forge identity headers.
+- **NGINX multi-`Set-Cookie` forwarding:** Because NGINX `$upstream_http_set_cookie` only captures the first `Set-Cookie` header, use the dedicated single-value headers (`X-23Pass-Set-Cookie-State`, `X-23Pass-Clear-Cookie-Prod`, `X-23Pass-Clear-Cookie-Dev`, `X-23Pass-Set-Cookie-Session`) emitted by `/_23pass_auth_nginx`.
+- **Geo header trust:** Explicitly configure `PASS23_TRUSTED_GEO_PROVIDER` (`cloudflare`, `vercel`, `cloudfront`, `gcp`, `edge`, or `none`) to match your actual edge CDN.
