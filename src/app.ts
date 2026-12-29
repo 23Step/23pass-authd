@@ -283,6 +283,19 @@ async function readBoundedBody(
   return { ok: true, body: merged };
 }
 
+function hostMatchesPolicyOrSubdomain(candidateHost: string, policyHostname: string): boolean {
+  const cleanCandidate = candidateHost.trim().toLowerCase().replace(/:\d+$/, '');
+  const cleanPolicy = policyHostname.trim().toLowerCase().replace(/:\d+$/, '');
+  if (!cleanCandidate || !cleanPolicy) return false;
+  const bareCandidate = cleanCandidate.startsWith('www.') ? cleanCandidate.slice(4) : cleanCandidate;
+  const barePolicy = cleanPolicy.startsWith('www.') ? cleanPolicy.slice(4) : cleanPolicy;
+  return (
+    cleanCandidate === cleanPolicy ||
+    bareCandidate === barePolicy ||
+    cleanCandidate.endsWith(`.${barePolicy}`)
+  );
+}
+
 function reconstructOriginalRequest(
   incoming: Request,
   fallbackHost: string,
@@ -290,7 +303,8 @@ function reconstructOriginalRequest(
   allowDevHeaders: boolean,
   trustedGeoProvider: TrustedGeoProvider | undefined,
   trustedProxyHops = 1,
-): { request: Request; peerIp?: string } {
+  policyHostname?: string | null,
+): { request: Request; peerIp?: string; rawPathname: string } {
   const rawHeaders = incoming.headers;
   const incomingUrl = new URL(incoming.url);
   const envoyPathFallback = incomingUrl.pathname.startsWith('/check/')
@@ -368,23 +382,72 @@ function reconstructOriginalRequest(
     );
   }
 
-  const forwardedHost =
-    pickRightmostHeaderValue(rawHeaders, ['X-Forwarded-Host', 'X-Original-Host', 'Host']) ||
-    fallbackHost;
+  // MED-11: Pin host/proto headers by proxyType and fail closed in `auto` mode when multiple
+  // forwarded host or proto headers disagree (preventing spoofed `X-Forwarded-Host` injection).
+  let forwardedHost = '';
+  let protoRaw = '';
+  if (proxyType === 'nginx') {
+    forwardedHost =
+      pickRightmostHeaderValue(rawHeaders, ['X-Original-Host', 'Host', 'X-Forwarded-Host']) ||
+      fallbackHost;
+    protoRaw = pickRightmostHeaderValue(rawHeaders, ['X-Original-Proto', 'X-Forwarded-Proto']).toLowerCase();
+  } else if (proxyType === 'envoy') {
+    forwardedHost =
+      pickRightmostHeaderValue(rawHeaders, ['Host', 'X-Forwarded-Host']) || fallbackHost;
+    protoRaw = pickRightmostHeaderValue(rawHeaders, ['X-Forwarded-Proto']).toLowerCase();
+  } else if (proxyType === 'traefik' || proxyType === 'caddy') {
+    forwardedHost =
+      pickRightmostHeaderValue(rawHeaders, ['X-Forwarded-Host', 'Host']) || fallbackHost;
+    protoRaw = pickRightmostHeaderValue(rawHeaders, ['X-Forwarded-Proto']).toLowerCase();
+  } else {
+    const normalizeHostCmp = (h: string) => h.trim().toLowerCase();
+    const autoHostCandidates = ['X-Forwarded-Host', 'X-Original-Host']
+      .map((name) => pickRightmostHeaderValue(rawHeaders, [name]))
+      .filter(Boolean)
+      .map(normalizeHostCmp);
+    if (new Set(autoHostCandidates).size > 1) {
+      throw new InvalidForwardedRequestError(
+        'conflicting_forwarded_headers',
+        'Conflicting forwarded Host headers detected in auto proxy mode.',
+      );
+    }
+    const autoProtoCandidates = ['X-Forwarded-Proto', 'X-Original-Proto']
+      .map((name) => pickRightmostHeaderValue(rawHeaders, [name]).toLowerCase())
+      .filter((v) => v === 'http' || v === 'https');
+    if (new Set(autoProtoCandidates).size > 1) {
+      throw new InvalidForwardedRequestError(
+        'conflicting_forwarded_headers',
+        'Conflicting forwarded Proto headers detected in auto proxy mode.',
+      );
+    }
+    forwardedHost =
+      autoHostCandidates[0] ||
+      pickRightmostHeaderValue(rawHeaders, ['Host']) ||
+      fallbackHost;
+    protoRaw = autoProtoCandidates[0] || '';
+  }
   if (!isValidForwardedHost(forwardedHost)) {
     throw new InvalidForwardedRequestError(
       'invalid_forwarded_host',
       'Invalid or malformed forwarded host header.',
     );
   }
-
-  const protoRaw = pickRightmostHeaderValue(rawHeaders, [
-    'X-Forwarded-Proto',
-    'X-Original-Proto',
-  ]).toLowerCase();
+  // MED-20: When the synced site policy hostname is known (and non-local), reject spoofed
+  // `X-Original-Host` / `X-Forwarded-Host` values outside the site's registered host/subdomains
+  // by falling back to the trusted policy hostname.
+  const cleanPolicyHost = (policyHostname ?? '').trim();
+  const isPolicyNonLocal =
+    Boolean(cleanPolicyHost) &&
+    !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(cleanPolicyHost);
+  if (isPolicyNonLocal && !hostMatchesPolicyOrSubdomain(forwardedHost, cleanPolicyHost)) {
+    forwardedHost = cleanPolicyHost;
+  }
   const proto = protoRaw === 'http' || protoRaw === 'https' ? protoRaw : 'https';
 
   const uriPathAndQuery = sanitizeForwardedUri(rawUri);
+  // HIGH-07: Capture unnormalized raw pathname BEFORE WHATWG `new URL()` collapses dot-segments,
+  // percent-encoded traversal (`%2e%2e`), or backslashes so MED-08 route-guard protection holds.
+  const rawPathname = uriPathAndQuery.split(/[?#]/, 1)[0] || '/';
 
   const cleanHeaders = sanitizeIncomingHeaders(rawHeaders, allowDevHeaders, {
     omitHostAndContentLength: true,
@@ -426,6 +489,7 @@ function reconstructOriginalRequest(
   return {
     request: reconstructed,
     peerIp,
+    rawPathname,
   };
 }
 
@@ -615,7 +679,7 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
         modeParam === 'nginx' ? 'nginx' : modeParam === 'standard' ? 'standard' : defaultMode;
     }
 
-    let reconstructed: { request: Request; peerIp?: string };
+    let reconstructed: { request: Request; peerIp?: string; rawPathname: string };
     try {
       reconstructed = reconstructOriginalRequest(
         c.req.raw,
@@ -624,6 +688,7 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
         allowDevHeaders,
         trustedGeoProvider,
         trustedProxyHops,
+        guard.getPolicyStatus().hostname ?? configuredDefaultHost ?? null,
       );
     } catch (err) {
       const code =
@@ -638,6 +703,7 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
     const result = await guard.evaluateRequest(reconstructed.request, {
       trustForwardedHost: true,
       peerIp: reconstructed.peerIp,
+      rawPathname: reconstructed.rawPathname,
     });
 
     if (result.action === 'allow') {
