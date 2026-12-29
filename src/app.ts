@@ -107,6 +107,25 @@ function isValidForwardedHost(host: string): boolean {
   return true;
 }
 
+function extractRawPathAndQuery(rawUrl: string): string {
+  let target = rawUrl.trim();
+  const schemeMatch = /^https?:\/\//i.exec(target);
+  if (schemeMatch) {
+    const afterScheme = target.slice(schemeMatch[0].length);
+    const delimIdx = afterScheme.search(/[\\/?#]/);
+    if (delimIdx === -1) {
+      target = '/';
+    } else {
+      const rest = afterScheme.slice(delimIdx);
+      target = rest.startsWith('/') ? rest : `/${rest}`;
+    }
+  } else if (target && !target.startsWith('/')) {
+    target = `/${target}`;
+  }
+  const hashIdx = target.indexOf('#');
+  return (hashIdx >= 0 ? target.slice(0, hashIdx) : target) || '/';
+}
+
 function sanitizeForwardedUri(rawUri: string): string {
   const trimmed = rawUri.trim();
   if (!trimmed) {
@@ -121,13 +140,13 @@ function sanitizeForwardedUri(rawUri: string): string {
       'Forwarded URI contains illegal control characters.',
     );
   }
-  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+  if (/^https?:\/\//i.test(trimmed)) {
     try {
-      const parsed = new URL(trimmed);
-      return `${parsed.pathname}${parsed.search}`;
+      new URL(trimmed);
     } catch {
       throw new InvalidForwardedRequestError('invalid_forwarded_uri', 'Malformed forwarded URI.');
     }
+    return extractRawPathAndQuery(trimmed);
   }
   return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
 }
@@ -304,12 +323,19 @@ function reconstructOriginalRequest(
   trustedGeoProvider: TrustedGeoProvider | undefined,
   trustedProxyHops = 1,
   policyHostname?: string | null,
+  rawIncomingUrl?: string,
 ): { request: Request; peerIp?: string; rawPathname: string } {
   const rawHeaders = incoming.headers;
   const incomingUrl = new URL(incoming.url);
-  const envoyPathFallback = incomingUrl.pathname.startsWith('/check/')
-    ? `${incomingUrl.pathname.slice('/check'.length)}${incomingUrl.search}`
-    : '';
+  const rawIncomingPathAndQuery =
+    typeof rawIncomingUrl === 'string' && rawIncomingUrl.trim().length > 0
+      ? extractRawPathAndQuery(rawIncomingUrl)
+      : `${incomingUrl.pathname}${incomingUrl.search}`;
+  const envoyPathFallback = rawIncomingPathAndQuery.startsWith('/check/')
+    ? rawIncomingPathAndQuery.slice('/check'.length)
+    : incomingUrl.pathname.startsWith('/check/')
+      ? `${incomingUrl.pathname.slice('/check'.length)}${incomingUrl.search}`
+      : '';
 
   let rawMethod = '';
   let rawUri = '';
@@ -680,6 +706,7 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
     }
 
     let reconstructed: { request: Request; peerIp?: string; rawPathname: string };
+    const rawIncomingUrl = (c.env as { incoming?: { url?: string } } | undefined)?.incoming?.url;
     try {
       reconstructed = reconstructOriginalRequest(
         c.req.raw,
@@ -689,6 +716,7 @@ export function createAuthSidecarApp(options: AuthSidecarOptions) {
         trustedGeoProvider,
         trustedProxyHops,
         guard.getPolicyStatus().hostname ?? configuredDefaultHost ?? null,
+        rawIncomingUrl,
       );
     } catch (err) {
       const code =

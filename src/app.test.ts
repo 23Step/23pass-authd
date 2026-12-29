@@ -1061,4 +1061,57 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     expect(loc).not.toContain('evil.attacker.example');
     expect(loc).toContain(encodeURIComponent(`https://${HOSTNAME}/admin/panel`));
   });
+
+  it('Internal Pentest #3 (MED-19): preserves rawPathname for absolute-form X-Forwarded-Uri and raw Node incoming.url on Envoy /check/*', async () => {
+    const { app } = await buildFixture('standard');
+
+    // 1. Absolute-form X-Forwarded-Uri with dot-segments / matrix params must NOT be collapsed by new URL()
+    for (const uri of [
+      `https://${HOSTNAME}/admin/../api/public/health`,
+      `HTTPS://${HOSTNAME}/admin/..;x/panel?foo=1#frag`,
+      `http://${HOSTNAME}/public/../%61dmin/users`,
+    ]) {
+      const res = await app.request('http://127.0.0.1:2323/check', {
+        headers: {
+          'X-Forwarded-Host': HOSTNAME,
+          'X-Forwarded-Proto': 'https',
+          'X-Forwarded-Method': 'GET',
+          'X-Forwarded-Uri': uri,
+          Accept: 'application/json',
+          'CF-IPCountry': 'AU',
+        },
+      });
+      expect(res.status).toBe(401);
+    }
+
+    // 2. Envoy /check/* fallback uses raw `c.env.incoming.url` so `/check/admin/../api/public/health`
+    //    cannot bypass `/admin/*` via WHATWG URL dot-segment collapsing on `c.req.raw.url`
+    const envoyRes = await app.fetch(
+      new Request('http://127.0.0.1:2323/check/api/public/health', {
+        headers: {
+          Host: HOSTNAME,
+          'X-Forwarded-Proto': 'https',
+          Accept: 'application/json',
+          'CF-IPCountry': 'AU',
+        },
+      }),
+      { incoming: { url: '/check/admin/../api/public/health' } },
+    );
+    expect(envoyRes.status).toBe(401);
+
+    // Absolute-form raw Node incoming.url on Envoy /check/* also preserves raw traversal
+    const envoyAbsRes = await app.fetch(
+      new Request('http://127.0.0.1:2323/check/api/public/health', {
+        headers: {
+          Host: HOSTNAME,
+          'X-Forwarded-Proto': 'https',
+          Accept: 'application/json',
+          'CF-IPCountry': 'AU',
+        },
+      }),
+      { incoming: { url: `http://127.0.0.1:2323/check/admin/%2e%2e/api/public/health#frag` } },
+    );
+    expect(envoyAbsRes.status).toBe(401);
+  });
 });
+
