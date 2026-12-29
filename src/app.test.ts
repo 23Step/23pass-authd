@@ -729,6 +729,34 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
     });
     expect(envoyRes.status).toBe(401);
 
+    // 3b. Envoy /check/<path> in auto mode rejects spoofed X-Original-URI or X-Original-Method conflicts (400)
+    const envoySpoofUriRes = await app.request('http://127.0.0.1:2323/check/admin/users', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Original-URI': '/public',
+        'CF-IPCountry': 'US',
+      },
+    });
+    expect(envoySpoofUriRes.status).toBe(400);
+    expect(((await envoySpoofUriRes.json()) as { error?: string }).error).toBe(
+      'conflicting_forwarded_headers',
+    );
+
+    const envoySpoofMethodRes = await app.request('http://127.0.0.1:2323/check/admin/users', {
+      method: 'POST',
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Original-Method': 'GET',
+        'CF-IPCountry': 'US',
+      },
+    });
+    expect(envoySpoofMethodRes.status).toBe(400);
+    expect(((await envoySpoofMethodRes.json()) as { error?: string }).error).toBe(
+      'conflicting_forwarded_headers',
+    );
+
     // 4. Client-injected X-23Pass-CF-AU-VPN: 1 is stripped so it cannot cause DoS against clean AU traffic
     const strippedVpnRes = await app.request('http://127.0.0.1:2323/check', {
       headers: {
@@ -999,5 +1027,38 @@ describe('23pass-authd zero-code proxy & API gateway sidecar', () => {
         PASS23_ALLOW_QUERY_MODE: 'true',
       }).lockProxyMode,
     ).toBe(false);
+  });
+
+  it('Internal Pentest #2 (HIGH-07 & MED-20): preserves rawPathname against encoded dot-segment bypass and pins spoofed X-Forwarded-Host to synced policy hostname', async () => {
+    const { app } = await buildFixture('standard');
+
+    // HIGH-07: Encoded dot-segment traversal `/admin/%2e%2e/api/public/health` must NOT bypass `/admin/*`
+    const traversalRes = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': HOSTNAME,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/admin/%2e%2e/api/public/health',
+        Accept: 'text/html',
+        'CF-IPCountry': 'AU',
+      },
+    });
+    expect([302, 401]).toContain(traversalRes.status);
+
+    // MED-20: Spoofed `X-Forwarded-Host: evil.attacker.example` must NOT leak into `return_to` redirect
+    const spoofedHostRes = await app.request('http://127.0.0.1:2323/check', {
+      headers: {
+        'X-Forwarded-Host': 'evil.attacker.example',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Method': 'GET',
+        'X-Forwarded-Uri': '/admin/panel',
+        Accept: 'text/html',
+        'CF-IPCountry': 'AU',
+      },
+    });
+    expect(spoofedHostRes.status).toBe(302);
+    const loc = spoofedHostRes.headers.get('Location') ?? '';
+    expect(loc).not.toContain('evil.attacker.example');
+    expect(loc).toContain(encodeURIComponent(`https://${HOSTNAME}/admin/panel`));
   });
 });

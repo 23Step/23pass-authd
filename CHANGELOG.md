@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.7.0 — 2026-12-29
+
+- Upgraded `@23pass/node` dependency to `^2.7.0` (separate physical IP vs document country filters, fail-closed disjoint rule intersection, Tor `T1` geo-jump binding, pinned `X-Forwarded-Host`, Biometric standardization, and Internal Pentest #1 & #2 remediations), `hono` to `^5.0.5`, and `@hono/node-server` to `^2.2.0`.
+- **Security hardening (HIGH-07 / MED-20 / LOW-11):**
+  - Preserved `rawPathname` from forwarded reverse-proxy URI headers into `guard.evaluateRequest()` to block encoded dot-segment route-matching bypasses.
+  - Pinned reconstructed `X-Forwarded-Host` against the site's registered policy hostname / configured default host.
+  - Stripped bundled `npm`, `npx`, `corepack`, and `yarn` from the runtime Docker image to eliminate package-manager CVEs and reduce container attack surface.
+
 ## 2.6.0 — 2026-12-26
 
 - Upgraded `@23pass/node` dependency to `^2.6.0` (restored batched route/action metrics with graceful `guard.flushMetrics()` on `SIGTERM`/`SIGINT`, mobile callback state fix, Global Biometric/Country/Email filters, and ReDoS/URL security hardening).
